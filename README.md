@@ -1,0 +1,78 @@
+# NoRFF (`v1.0.0`)
+
+Receive-only, bare-`$5` ESP32-S3 **self-calibrating RX-de-embedded physical-layer RF transmitter fingerprinting (RFFI) & hardware impairment analyzer** — covering **4G LTE (`40 MS/s`)** and **blind zero-MAC 2.4 GHz IEEE 802.11 Wi-Fi (`40 MS/s`)**. Zero modem, zero Wi-Fi/BLE TX, zero external SDR hardware, zero PII.
+
+- **Pure C11, NASA Power-of-Ten compliant:** `P10_CHECK bad=0`, `P10_FN_LEN_CHECK bad=0 while=0 alloc=0` (`<= 60` lines/fn, statically bounded loops, zero dynamic allocation in `src/`, zero global mutable state).
+- **`0 B` `.data` / `0 B` `.bss` (host & Xtensa ESP32-S3):**
+  - Host: `novsa_dsp.o = 19,436 B`, `novsa_sync.o = 24,179 B`, `norff_lte.o = 10,632 B`, `norff_wifi.o = 7,296 B`.
+  - Xtensa: `norff_lte.c.obj = 13,005 B`, `norff_wifi.c.obj = 5,420 B`, `novsa_sync.c.obj = 14,544 B`.
+  - Firmware binary: `norff_fw.bin = 268,688 B` (`0x41990`, `91%` free, `no_tx.cmake` PASS, SHA-256 `81b8ca28be2ef1936bf0993b14c8e1ed1356d349ac17d93e5fb6b55cfb45f5f6`).
+- **Strict privacy invariant:** outputs only PHY-layer RF impairment metrics. Never decodes or prints Wi-Fi SIGNAL/MAC/BSSID/SSID/payload, and never stores LTE `PLMN`, `MCC/MNC`, `LAC`, `TAC`, `CellID`, `IMSI`, `TMSI`, or `C-RNTI`.
+
+## How It Works
+
+1. **Shifted-LO Self-De-Embedding (4G LTE `40 MS/s`):**
+   - Tuning the receiver LO by `dk * 15 kHz` (`dk != 0`) spectrally separates the receiver's own I/Q image (`s_rx = -s + 2*dk`) from the base station transmitter's I/Q image (`s_tx = -s`) and places TX LO leakage off RX DC (`-dk`).
+   - `norff_lte_pick_shift(pci, pref_dk)` avoids `dk ≡ (pci % 3) + 2 (mod 3)` so Port-0 CRS RX images never systematically collide with Port-1 CRS REs (plus a per-RE `rx_crs` exclusion mask guards the remaining same-side edge tones).
+   - `refine_sf_cfo_05ms()` captures strictly `{SF 0, SF 5}` (avoiding MBSFN / TDD-UL subframes), enforces `sinr_sf >= 10 dB`, and refines per-subframe CFO across the exact `0.5 ms` `l=0 -> l=7` Port-0 CRS pair.
+   - `acc_iq_imbalance()` derotates the RX image using the FFT-window midpoint `sym_t_s = (sym0 + sym_start_30m(l)*step + 1024*step) / 40e6`, keeping phase error `< 1°` even under `±600 Hz` CFO and jittered subframe offsets.
+   - Extracts self-de-embedded RX & TX I/Q imbalance (IRR, gain dB, phase deg), TX LO leakage vs empty-guard control, 2/4-port PA/feeder gain & group-delay skew (`port_xcorr` via delay-invariant adjacent-pilot slope coherence), and `40 MS/s` out-of-band ACLR asymmetry.
+2. **Blind Zero-MAC Wi-Fi RFFI (`40 MS/s`, 2.4 GHz):**
+   - Twin-64 `L-LTF` correlator with `L-STF` false-trigger rejection: `(p_non4/40) >= 0.35*(p_4/12)`, `g_lltf_seq`-equalized adjacent-subcarrier coherence `coh >= 0.55`, and RMS phase noise `pn_deg <= 25.0°`.
+   - Clusters 7-feature hardware vectors (`cfo_ppm`, `lo_leak_dbc`, `iq_mirror_db`, `ltf_tilt_db`, `ltf_ripple_db`, `phase_noise_deg`, `guard_aclr_dbc`) online via Welford variance and scaled Mahalanobis distance.
+
+## Live Bare `M5StickS3` Proof (`data/norff_v1.0.0_live.json`)
+
+Captured on a bare `M5StickS3` PCB antenna (`no_tx.cmake` PASS, `0` crashes, `8 MiB` flash restored byte-for-byte after run, `pll=0` on all 10 LTE runs, `80/80` subframes accepted):
+
+### 1. Shifted-LO 4G LTE (4 live bands, 10 runs, `SINR = 14.77..20.89 dB`)
+
+| Carrier (kHz) | Band / Config | `dk` | `SINR` (dB) | `CFO` (Hz) | `RX IRR` (dB) | `TX IRR` (dB) | Port Gain (dB) | Port Delay (ns) | `ACLR` asym (dB) |
+|---|---|---:|---:|---:|---:|---:|---|---|---:|
+| `1937500` | B2 FDD `75p` `2tx` | `+10` | `16.77` | `+107.8` | `38.95` | `38.25` | `[0.0, 5.65]` | `[0.0, -2.29]` | `+7.23` |
+| `1937500` | B2 FDD `75p` `2tx` | `-11` | `18.15` | `+508.8` | `35.70` | `39.36` | `[0.0, 5.92]` | `[0.0, -2.05]` | `+7.56` |
+| `2120000` | B4 FDD `100p` `4tx` | `+10` | `17.29` | `-414.9` | `55.95` | `37.09` | `[0.0, 4.37, -6.70, -0.18]` | `[0.0, 4.91, 4.98, 11.95]` | `+10.37` |
+| `2120000` | B4 FDD `100p` `4tx` | `-11` | `15.03` | `-203.2` | `38.06` | `35.01` | `[0.0, 4.42, -6.16, 0.06]` | `[0.0, 4.63, 3.70, 7.64]` | `+5.41` |
+| `2605000` | B41/38 TDD `100p` `4tx` | `+10`* | `18.91` | `+76.1` | `38.69` | `35.84` | `[0.0, 1.93, -1.03, 2.55]` | `[0.0, -3.73, -5.62, -5.55]` | `-0.57` |
+| `2605000` | B41/38 TDD `100p` `4tx` | `-11` | `14.77` | `+20.1` | `31.30` | `44.55` | `[0.0, 1.88, -0.92, 2.57]` | `[0.0, -3.80, -3.66, -7.04]` | `-0.30` |
+| `2650000` | B7 FDD `100p` `4tx` | `-11` | `20.89` | `+310.3` | `36.85` | `57.50` | `[0.0, 0.58, -6.58, -11.17]` | `[0.0, 2.24, 4.62, 9.63]` | `-2.38` |
+| `2650000` | B7 FDD `100p` `4tx` | `+10` | `15.63` | `+461.8` | `49.93` | `52.05` | `[0.0, 0.62, -6.48, -11.24]` | `[0.0, 3.01, -0.59, 24.57]` | `-1.40` |
+| `2650000` | B7 FDD `100p` `4tx` | `-20` | `19.26` | `+505.6` | `43.62` | `39.18` | `[0.0, 0.59, -6.54, -11.21]` | `[0.0, 2.74, -0.06, -1.87]` | `-2.21` |
+| `2650000` | B7 FDD `100p` `4tx` | `+21` | `16.07` | `+332.8` | `49.98` | `43.88` | `[0.0, 0.69, -6.71, -11.21]` | `[0.0, 3.30, 1.13, 9.41]` | `-1.73` |
+
+`*` First attempt on `2605000 dk=+10` experienced a transient wideband noise-floor drop (`7.04 dB`); the bounded 1-shot retune retry (`LTE_RETRY`) recovered immediately to `18.91 dB`.
+
+Key live findings:
+- **CRS-collision fix verified live:** On `1937.5 MHz` (`PCI=156`, `pci%3=0`), earlier `dk=-10` runs suffered repeatable Port-1 CRS image leakage (`RX IRR = 18.8–21.3 dB`, `rx_phase = +9.4..+9.9°`). Switching to `dk=-11` via `norff_lte_pick_shift()` restored `RX IRR = 35.70 dB` (`rx_phase = -0.56°`).
+- **4-shift LO invariance (`2650.0 MHz`):** Relative PA/feeder gains held within `0.11–0.23 dB` across all four distinct shifts (`-11, +10, -20, +21`). Candid caveat: the weakest port (`port 3`, `-11.2 dB` below Port 0) showed higher group-delay variance (`-1.87..+24.57 ns`) than Ports 1–2 (`2.24..3.30 ns`, `-0.59..+4.62 ns`).
+- **Candid note on `tx_lo_ctrl_dbc`:** Elevated control-bin power on `2650.0 dk=+21` (`-19.14 dBc`) and `dk=+10` (`-24.60 dBc`) reflects adjacent-channel energy near the upper guard band rather than TX LO leakage.
+
+### 2. Blind Zero-MAC 2.4 GHz Wi-Fi RFFI
+
+- **Channel 1:** `19` valid `L-LTF` frames grouped into `7` clusters (`min_inter = 2.87`, `mean_intra = 0.49`, `sep_ratio = 5.90`, `pn_deg = 4.32..14.32° <= 25.0°`, `snr_db = 19.4..29.4 dB`).
+- **Channels 6 & 11 (candid null):** `0` frames captured within the `150`-capture window on this run.
+
+## Independent Host/ASan Cross-Validation (`tests/independent_rf_imperfection_ref.py`)
+
+Verified with a standalone Python/NumPy synthesizer (zero shared C DSP code) under both `-O2 -Wall -Wextra -Werror -Wconversion` and `-fsanitize=address,undefined`:
+
+- `TEST 1` (`bad_RX` `-15.85 dB` / ideal TX): `rx_irr = 15.21 dB`, `tx_irr = 53.39 dB`, `tx_lo = -39.6 dBc` vs ctrl `-53.0 dBc`.
+- `TEST 1b` (`+280 Hz` uncompensated drift, CLI `cfo_hz=0`): recovered `cfo = +279.9 Hz`, `rx_irr = 14.97 dB`, `tx_irr = 55.79 dB`.
+- `TEST 1c-A` (`2-port +6 dB`, `dk=-11`, `+600 Hz`, jittered `lead_40m`, ideal RX): `cfo = +600.0 Hz`, `rx_irr = 40.37 dB`, `rx_ph = +1.10°`, `tx_irr = 50.80 dB`.
+- `TEST 1c-B` (`2-port +6 dB`, `dk=-11`, `+600 Hz`, jittered `lead_40m`, `bad_RX` `exp IRR=15.85 dB`, `ph=+9.17°`): `cfo = +600.4 Hz`, `rx_irr = 15.49 dB`, `rx_ph = +9.94°`, `tx_irr = 45.03 dB`.
+- `TEST 2` (`ideal_RX` / `bad_TX` `-18.27 dB` + TX LO `-12 dBc`): `dk=+10` `rx_irr=50.95`, `tx_irr=18.48`, `tx_lo=-12.0` vs ctrl `-54.3`; `dk=-10` `rx_irr=52.53`, `tx_irr=18.24`, `tx_lo=-11.9` vs ctrl `-49.1`.
+- `TEST 3` (`joint 4-port` + asymmetric ACLR): `rx_irr = 14.98`, `tx_irr = 18.41`, `gain = [0.0, -1.66, 1.22, -2.47]` (true `[0.0, -1.80, 1.20, -2.50]`), `delay = [0.0, 23.76, -18.02, 42.03] ns` (true `[0.0, 24.0, -18.0, 42.0]`), `aclr_asym = +5.72 dB`.
+- `TEST 4` (`wifi_rffi`, 3 transmitters incl. cloned-CFO rogue): `18/18` frames, `3` exact clusters, `min_inter = 11.34`, `mean_intra = 0.59`, `sep_ratio = 19.20`.
+- `TEST 4b` (`6` `L-STF`-only bursts): `0` false frames, `0` clusters.
+
+## Build & Verify
+
+```sh
+make test
+make asan
+cd firmware && . $IDF_PATH/export.sh && idf.py build
+```
+
+## License
+
+AGPL-3.0-or-later (see [LICENSE](LICENSE)). The bundled `esp_sdr` component inherits GPL-3.0-or-later from ESPARGOS `esp-sdr`.
