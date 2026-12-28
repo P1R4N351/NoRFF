@@ -233,11 +233,30 @@ def run_cli(exe: str, args: list[str]) -> dict:
     return json.loads(res.stdout.strip())
 
 
+def test_cfo_branches(exe: str, tdir: Path) -> None:
+    for cfo in (-1250, -1050, -950, 950, 1050, 1250):
+        rng = np.random.default_rng(492)
+        files = []
+        for sf in range(8):
+            iq = synth_lte_sf_40m_rff(
+                156, 100, 1, sf, 2000.0, cfo, 10, 0j, .14-.08j, 0.0,
+                14-9j, [0.], [0.], [0.], 0., rng,
+            )
+            p = tdir / f"branch{sf}.bin"
+            pack_iq10(iq, p)
+            files.append(str(p))
+        result = run_cli(exe, ["--lte", "2120000", "156", "100", "1", "0", "10", "2000"] + files)
+        assert result["ok"] and result["n_sf"] == 8, (cfo, result)
+        assert abs(result["cfo_hz"] - cfo) < 3.0, (cfo, result["cfo_hz"])
+    print("PASS CFO branch checks with a stale 0 Hz starting estimate")
+
+
 def main() -> int:
     exe = sys.argv[1] if len(sys.argv) > 1 else "./build/norff_verify"
     rng = np.random.default_rng(20261228)
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
+        test_cfo_branches(exe, tdir)
         # TEST 1: NULL CONTROL A — terrible RX I/Q (-16 dB), IDEAL TX I/Q (0) -> must NOT leak into TX!
         eps_rx_bad = 0.14 - 0.08j  # |eps|=0.161 -> IRR=15.85 dB
         files_a = []

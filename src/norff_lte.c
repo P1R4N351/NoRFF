@@ -3,6 +3,7 @@
  * imbalance de-embedding, TX LO carrier leakage, 4-port PA/feeder skew,
  * and out-of-band ACLR analyzer. Zero heap, 0 B static .data/.bss. */
 #include "norff.h"
+#include "norff_json.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -47,7 +48,7 @@ static int rf_to_k(int s_idx, int nprb)
 	return (s_idx < 0) ? (s_idx + half) : (s_idx + half - 1);
 }
 
-static float cp_corr_40m(const int16_t *iq40, int n_samp, int base)
+static float cp_corr_40m(const int16_t *iq40, int n_samp, int base, double *cfo_hz)
 {
 	static const int soff[4] = { 208, 3063, 5917, 8771 };
 	static const int cp_l[4] = { 208, 188, 188, 188 };
@@ -66,6 +67,9 @@ static float cp_corr_40m(const int16_t *iq40, int n_samp, int base)
 			ey += br * br + bi * bi;
 		}
 	}
+	if (cfo_hz != NULL) {
+		*cfo_hz = -atan2((double)si, (double)sr) * NOVSA_FS_40M / (NR_TWO_PI * (double)lag);
+	}
 	return sqrtf(sr * sr + si * si) / (sqrtf(ex * ey) + 1e-6f);
 }
 
@@ -77,7 +81,7 @@ static double coarse_sym0_40m(const int16_t *iq40, int n_samp, double lead_40m)
 	float bm = -1.0f;
 	for (int p = lo; p <= hi; p += 32) {
 		if (p < 4 || p + 12000 >= n_samp) continue;
-		const float m = cp_corr_40m(iq40, n_samp, p);
+		const float m = cp_corr_40m(iq40, n_samp, p, NULL);
 		if (m > bm) { bm = m; best = (double)p; }
 	}
 	return best;
@@ -229,6 +233,21 @@ static int refine_sf_cfo_05ms(norff_ws_t *ws, const norff_lte_acc_t *acc,
 	const double d_cfo = atan2(ri, rr) / (NR_TWO_PI * 0.0005);
 	*cfo_out = acc->cfo_hz + (float)d_cfo;
 	return 0;
+}
+
+static bool resolve_cfo(const int16_t *iq, int n, double coarse, int dk,
+			float crs_hz, float *resolved)
+{
+	/* CP gives an independent branch reference. Remove the configured LO
+	 * shift and fold at the exact lag period before comparing with CRS. */
+	const double cp_period = NOVSA_FS_40M / 2667.0;
+	double cp_hz = 0.0;
+	if (cp_corr_40m(iq, n, (int)coarse, &cp_hz) < 0.22f) return false;
+	cp_hz = remainder(cp_hz + (double)dk * 15000.0, cp_period);
+	const double branch = (double)crs_hz + 2000.0 * round((cp_hz - (double)crs_hz) / 2000.0);
+	if (fabs(branch - cp_hz) > 450.0 || fabs(branch) > 6500.0) return false;
+	*resolved = (float)branch;
+	return true;
 }
 
 int norff_lte_pick_shift(int pci, int pref_dk)
@@ -401,10 +420,13 @@ int norff_lte_acc_sf_40m(norff_ws_t *ws, norff_lte_acc_t *acc,
 	if (!ws || !acc || !iq40 || !ws->ready || !novsa_valid_nprb(acc->nprb) || n_samp < 16000) {
 		return -1;
 	}
-	const double sym0 = fine_timing_cir_shifted(ws, iq40, n_samp, acc, sf,
-						    coarse_sym0_40m(iq40, n_samp, lead_40m));
+	if (!isfinite(lead_40m) || lead_40m < 0.0 || lead_40m > (double)n_samp ||
+	    !isfinite(acc->cfo_hz) || acc->lo_shift_sc < -128 || acc->lo_shift_sc > 128) return -1;
+	const double coarse = coarse_sym0_40m(iq40, n_samp, lead_40m);
+	const double sym0 = fine_timing_cir_shifted(ws, iq40, n_samp, acc, sf, coarse);
 	float cfo_sf = acc->cfo_hz;
-	if (refine_sf_cfo_05ms(ws, acc, iq40, n_samp, sf, sym0, &cfo_sf) != 0) return -2;
+	if (refine_sf_cfo_05ms(ws, acc, iq40, n_samp, sf, sym0, &cfo_sf) != 0 ||
+	    !resolve_cfo(iq40, n_samp, coarse, acc->lo_shift_sc, cfo_sf, &cfo_sf)) return -2;
 	const double step = NOVSA_FS_40M / NOVSA_FS_30M;
 	const int dk = acc->lo_shift_sc;
 	const int b_txdc = (-dk) & (NOVSA_NFFT - 1);
@@ -451,6 +473,7 @@ static void finish_iq_and_lo(const norff_lte_acc_t *acc, norff_lte_rff_t *out)
 		out->rx_phase_imb_deg = -2.0f * out->rx_eps_im * (float)(180.0 / NR_PI);
 	}
 	if (acc->lo_shift_sc != 0 && acc->tx_den > 1e-6) {
+		out->tx_iq_valid = true;
 		out->tx_eps_re = (float)(acc->tx_num_re / acc->tx_den);
 		out->tx_eps_im = (float)(acc->tx_num_im / acc->tx_den);
 		const float tm = hypotf(out->tx_eps_re, out->tx_eps_im);
@@ -507,29 +530,55 @@ void norff_lte_acc_finish(const norff_lte_acc_t *acc, norff_lte_rff_t *out)
 	}
 }
 
+static bool format_lte_levels(const norff_lte_rff_t *r, char *buf, int limit, int *off)
+{
+	char n[16][32];
+	return json_append(buf, limit, off,
+		"\"cfo_hz\":%s,\"cfo_ppm\":%s,\"sinr_db\":%s,"
+		"\"rx_irr_db\":%s,\"rx_gain_db\":%s,\"rx_phase_deg\":%s,"
+		"\"tx_irr_db\":%s,\"tx_gain_db\":%s,\"tx_phase_deg\":%s,"
+		"\"tx_lo_dbc\":%s,\"tx_lo_ctrl_dbc\":%s,\"rx_dc_dbfs\":%s,"
+		"\"inband_dbfs\":%s,\"aclr_lo_dbc\":%s,\"aclr_hi_dbc\":%s,\"aclr_asym_db\":%s,",
+		json_number(r->cfo_hz, r->ok, n[0]), json_number(r->cfo_ppm, r->ok, n[1]),
+		json_number(r->rs_sinr_db, r->ok, n[2]),
+		json_number(r->rx_irr_db, r->deembedded, n[3]),
+		json_number(r->rx_gain_imb_db, r->deembedded, n[4]),
+		json_number(r->rx_phase_imb_deg, r->deembedded, n[5]),
+		json_number(r->tx_irr_db, r->tx_iq_valid, n[6]),
+		json_number(r->tx_gain_imb_db, r->tx_iq_valid, n[7]),
+		json_number(r->tx_phase_imb_deg, r->tx_iq_valid, n[8]),
+		json_number(r->tx_lo_leak_dbc, r->ok && r->lo_shift_sc != 0, n[9]),
+		json_number(r->tx_lo_ctrl_dbc, r->ok && r->lo_shift_sc != 0, n[10]),
+		json_number(r->rx_dc_dbfs, r->ok, n[11]), json_number(r->inband_dbfs, r->ok, n[12]),
+		json_number(r->aclr_lo_dbc, r->ok, n[13]), json_number(r->aclr_hi_dbc, r->ok, n[14]),
+		json_number(r->aclr_asym_db, r->ok, n[15]));
+}
+
+static bool format_ports(const char *key, const float *values, int ports,
+			 bool available, bool comma, char *buf, int limit, int *off)
+{
+	char n[4][32];
+	return json_append(buf, limit, off, "%s\"%s\":[%s,%s,%s,%s]", comma ? "," : "", key,
+		json_number(values[0], available && ports > 0, n[0]),
+		json_number(values[1], available && ports > 1, n[1]),
+		json_number(values[2], available && ports > 2, n[2]),
+		json_number(values[3], available && ports > 3, n[3]));
+}
+
 int norff_format_lte_json(const norff_lte_rff_t *r, char *buf, int max_len)
 {
-	if (!r || !buf || max_len < 64) return 0;
-	return snprintf(
-		buf, (size_t)max_len,
+	if (!r || !buf || max_len < 1 || r->ports < 0 || r->ports > NORFF_MAX_PORTS) return -1;
+	int off = 0;
+	if (!json_append(buf, max_len, &off,
 		"{\"v\":\"%s\",\"rx_only\":true,\"carrier_khz\":%lu,\"lo_shift_sc\":%d,\"deembedded\":%s,"
-		"\"ok\":%s,\"tdd\":%s,\"pci\":%d,\"nprb\":%d,\"ports\":%d,\"n_sf\":%d,"
-		"\"cfo_hz\":%.1f,\"cfo_ppm\":%.3f,\"sinr_db\":%.2f,"
-		"\"rx_irr_db\":%.2f,\"rx_gain_db\":%.3f,\"rx_phase_deg\":%.2f,"
-		"\"tx_irr_db\":%.2f,\"tx_gain_db\":%.3f,\"tx_phase_deg\":%.2f,"
-		"\"tx_lo_dbc\":%.2f,\"tx_lo_ctrl_dbc\":%.2f,\"rx_dc_dbfs\":%.2f,"
-		"\"port_gain_db\":[%.2f,%.2f,%.2f,%.2f],\"port_delay_ns\":[%.2f,%.2f,%.2f,%.2f],"
-		"\"port_phase_deg\":[%.1f,%.1f,%.1f,%.1f],\"port_xcorr\":[%.3f,%.3f,%.3f,%.3f],"
-		"\"inband_dbfs\":%.2f,\"aclr_lo_dbc\":%.2f,\"aclr_hi_dbc\":%.2f,\"aclr_asym_db\":%.2f}",
+		"\"ok\":%s,\"tdd\":%s,\"pci\":%d,\"nprb\":%d,\"ports\":%d,\"n_sf\":%d,",
 		NORFF_VERSION, (unsigned long)r->carrier_khz, r->lo_shift_sc, r->deembedded ? "true" : "false",
-		r->ok ? "true" : "false", r->tdd ? "true" : "false", r->pci, r->nprb, r->ports, r->n_sf_acc,
-		(double)r->cfo_hz, (double)r->cfo_ppm, (double)r->rs_sinr_db,
-		(double)r->rx_irr_db, (double)r->rx_gain_imb_db, (double)r->rx_phase_imb_deg,
-		(double)r->tx_irr_db, (double)r->tx_gain_imb_db, (double)r->tx_phase_imb_deg,
-		(double)r->tx_lo_leak_dbc, (double)r->tx_lo_ctrl_dbc, (double)r->rx_dc_dbfs,
-		(double)r->port_gain_db[0], (double)r->port_gain_db[1], (double)r->port_gain_db[2], (double)r->port_gain_db[3],
-		(double)r->port_delay_ns[0], (double)r->port_delay_ns[1], (double)r->port_delay_ns[2], (double)r->port_delay_ns[3],
-		(double)r->port_phase_deg[0], (double)r->port_phase_deg[1], (double)r->port_phase_deg[2], (double)r->port_phase_deg[3],
-		(double)r->port_xcorr[0], (double)r->port_xcorr[1], (double)r->port_xcorr[2], (double)r->port_xcorr[3],
-		(double)r->inband_dbfs, (double)r->aclr_lo_dbc, (double)r->aclr_hi_dbc, (double)r->aclr_asym_db);
+		r->ok ? "true" : "false", r->tdd ? "true" : "false", r->pci, r->nprb, r->ports, r->n_sf_acc) ||
+	    !format_lte_levels(r, buf, max_len, &off) ||
+	    !format_ports("port_gain_db", r->port_gain_db, r->ports, r->ok, false, buf, max_len, &off) ||
+	    !format_ports("port_delay_ns", r->port_delay_ns, r->ports, r->ok, true, buf, max_len, &off) ||
+	    !format_ports("port_phase_deg", r->port_phase_deg, r->ports, r->ok, true, buf, max_len, &off) ||
+	    !format_ports("port_xcorr", r->port_xcorr, r->ports, r->ok, true, buf, max_len, &off) ||
+	    !json_append(buf, max_len, &off, "}")) return -1;
+	return off;
 }

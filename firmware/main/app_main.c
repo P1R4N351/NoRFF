@@ -224,10 +224,14 @@ static void measure_lte_shift(app_ctx_t *ctx, uint32_t f_khz, const novsa_cell_t
 		}
 	}
 	char json[1536];
-	(void)norff_format_lte_json(&r, json, (int)sizeof(json));
+	const int written = norff_format_lte_json(&r, json, (int)sizeof(json));
 	sdr_console_printf("[NORFF] LTE_RUN f=%lu dk=%+d g=%d pll=%d ok=%d/%d\n",
 			   (unsigned long)f_khz, dk, gain, pll_ret, ok, APP_N_SF);
-	sdr_console_printf("NORFF_LTE_JSON=%s\n", json);
+	if (written >= 0) {
+		sdr_console_printf("NORFF_LTE_JSON=%s\n", json);
+	} else {
+		sdr_console_printf("[NORFF] LTE_JSON_ERROR\n");
+	}
 }
 
 static void run_wifi_chan(app_ctx_t *ctx, int ch)
@@ -235,8 +239,8 @@ static void run_wifi_chan(app_ctx_t *ctx, int ch)
 	const uint32_t f_khz = (uint32_t)((2407 + 5 * ch) * 1000 + 312);
 	(void)esp_sdr_set_freq_corr_ppb(0);
 	const int gain = lock_gain(f_khz, 12, ESP_SDR_RATE_40MSPS, NULL);
-	norff_wifi_rff_t wf;
-	norff_wifi_init(&wf, ch, 312500.0f);
+	norff_wifi_rff_t *wf = &ctx->ws->wifi_rff;
+	norff_wifi_init(wf, ch, 312500.0f);
 	for (int i = 0; i < APP_WIFI_CAPS; i++) {
 		uint64_t t0 = 0ULL;
 		if (capture_span(ESP_SDR_RATE_40MSPS, 0ULL, 0U, ctx->words, &t0) == 0) {
@@ -244,16 +248,20 @@ static void run_wifi_chan(app_ctx_t *ctx, int ch)
 			norff_wifi_feat_t feats[6];
 			const int nf = norff_wifi_scan_40m(ctx->ws, ctx->iq40, (int)ESP_SDR_RX_SPAN_MAX,
 							   ch, 312500.0f, feats, 6);
-			for (int k = 0; k < nf; k++) norff_wifi_ingest(&wf, &feats[k]);
+			for (int k = 0; k < nf; k++) norff_wifi_ingest(wf, &feats[k]);
 		}
 		vTaskDelay(pdMS_TO_TICKS(10));
 	}
-	norff_wifi_finalize(&wf);
+	norff_wifi_finalize(wf);
 	char json[2048];
-	(void)norff_format_wifi_json(&wf, json, (int)sizeof(json));
+	const int written = norff_format_wifi_json(wf, json, (int)sizeof(json));
 	sdr_console_printf("[NORFF] WIFI_RUN ch=%d g=%d frames=%d clusters=%d\n",
-			   ch, gain, wf.n_frames_total, wf.n_clusters);
-	sdr_console_printf("NORFF_WIFI_JSON=%s\n", json);
+			   ch, gain, wf->n_frames_total, wf->n_clusters);
+	if (written >= 0) {
+		sdr_console_printf("NORFF_WIFI_JSON=%s\n", json);
+	} else {
+		sdr_console_printf("[NORFF] WIFI_JSON_ERROR\n");
+	}
 }
 
 void app_main(void)

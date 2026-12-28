@@ -77,10 +77,10 @@ static int run_lte(int argc, char **argv)
 	norff_lte_rff_t out;
 	norff_lte_acc_finish(&acc, &out);
 	char json[2048];
-	(void)norff_format_lte_json(&out, json, (int)sizeof(json));
-	puts(json);
+	const int written = norff_format_lte_json(&out, json, (int)sizeof(json));
+	if (written >= 0) puts(json);
 	free(ws);
-	return 0;
+	return written >= 0 ? 0 : 5;
 }
 
 static int run_wifi(int argc, char **argv)
@@ -92,8 +92,8 @@ static int run_wifi(int argc, char **argv)
 	norff_ws_init(ws);
 	const int ch = atoi(argv[2]);
 	const float shift = (float)strtod(argv[3], NULL);
-	norff_wifi_rff_t wf;
-	norff_wifi_init(&wf, ch, shift);
+	norff_wifi_rff_t *wf = &ws->wifi_rff;
+	norff_wifi_init(wf, ch, shift);
 	for (int a = 4; a < argc; a++) {
 		int n = 0;
 		uint32_t *words = read_words(argv[a], &n);
@@ -103,15 +103,15 @@ static int run_wifi(int argc, char **argv)
 		novsa_unpack_words(words, n, iq);
 		norff_wifi_feat_t feats[8];
 		const int nf = norff_wifi_scan_40m(ws, iq, n, ch, shift, feats, 8);
-		for (int i = 0; i < nf; i++) norff_wifi_ingest(&wf, &feats[i]);
+		for (int i = 0; i < nf; i++) norff_wifi_ingest(wf, &feats[i]);
 		free(iq); free(words);
 	}
-	norff_wifi_finalize(&wf);
+	norff_wifi_finalize(wf);
 	char json[2048];
-	(void)norff_format_wifi_json(&wf, json, (int)sizeof(json));
-	puts(json);
+	const int written = norff_format_wifi_json(wf, json, (int)sizeof(json));
+	if (written >= 0) puts(json);
 	free(ws);
-	return 0;
+	return written >= 0 ? 0 : 5;
 }
 
 int main(int argc, char **argv)

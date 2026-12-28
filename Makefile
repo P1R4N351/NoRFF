@@ -9,17 +9,24 @@ OBJS   := $(patsubst src/%.c,build/%.o,$(SRCS))
 
 all: build/norff_verify
 
-build/%.o: src/%.c include/novsa.h include/norff.h
+build/%.o: src/%.c include/novsa.h include/norff.h src/norff_json.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/norff_verify: $(OBJS) tools/norff_verify.c include/novsa.h include/norff.h
+build/norff_verify: $(OBJS) tools/norff_verify.c include/novsa.h include/norff.h src/norff_json.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(OBJS) tools/norff_verify.c -o build/norff_verify $(LIB)
 
-build/norff_verify_asan: $(SRCS) tools/norff_verify.c include/novsa.h include/norff.h
+build/norff_verify_asan: $(SRCS) tools/norff_verify.c include/novsa.h include/norff.h src/norff_json.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) $(SRCS) tools/norff_verify.c -o build/norff_verify_asan $(LIB)
+
+build/json_contract: $(OBJS) tests/json_contract.c
+	$(CC) $(CFLAGS) $(OBJS) tests/json_contract.c -o $@ $(LIB)
+
+build/json_contract_asan: $(SRCS) tests/json_contract.c include/norff.h src/norff_json.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(ASAN_FLAGS) $(SRCS) tests/json_contract.c -o $@ $(LIB)
 
 p10:
 	@python3 -c 'import glob,re,sys; bad=0; wh=0; ml=0; files=sorted(glob.glob("src/*.c")); \
@@ -32,11 +39,13 @@ p10:
 bss: $(OBJS)
 	@size $(OBJS)
 
-test: build/norff_verify p10 bss
+test: build/norff_verify build/json_contract p10 bss
 	python3 tests/independent_rf_imperfection_ref.py ./build/norff_verify
+	./build/json_contract
 
-asan: build/norff_verify_asan
+asan: build/norff_verify_asan build/json_contract_asan
 	python3 tests/independent_rf_imperfection_ref.py ./build/norff_verify_asan
+	./build/json_contract_asan
 
 clean:
 	rm -rf build

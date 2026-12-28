@@ -13,10 +13,11 @@ extern "C" {
 #endif
 
 #define NORFF_RX_ONLY        1
-#define NORFF_VERSION        "1.0.0"
+#define NORFF_VERSION        "1.0.1"
 #define NORFF_MAX_PORTS      4
 #define NORFF_WIFI_MAX_CLUST 8
 #define NORFF_WIFI_FEAT_N    7
+#define NORFF_WIFI_MAX_FRAMES 900
 #define NORFF_WIFI_D_THR     3.0f
 #define NORFF_EPS_FLOOR      1.0e-4f
 
@@ -24,7 +25,8 @@ typedef struct {
 	/* Zero-PII PHY metadata */
 	uint32_t carrier_khz;
 	int      lo_shift_sc;       /* e.g. +10 (+150 kHz) or -10 (-150 kHz) */
-	bool     deembedded;        /* true only when lo_shift_sc != 0 */
+	bool     deembedded;        /* RX separation has usable support */
+	bool     tx_iq_valid;
 	bool     ok;
 	bool     tdd;
 	int      pci;
@@ -105,9 +107,17 @@ typedef struct {
 } norff_wifi_cluster_t;
 
 typedef struct {
+	float feature[NORFF_WIFI_FEAT_N];
+	float snr;
+} norff_wifi_sample_t;
+
+typedef struct {
 	int                  channel;
 	float                lo_shift_hz;
 	int                  n_frames_total;
+	int                  n_capacity_dropped;
+	int                  n_nonfinite_dropped;
+	norff_wifi_sample_t  samples[NORFF_WIFI_MAX_FRAMES];
 	int                  n_clusters;
 	norff_wifi_cluster_t clust[NORFF_WIFI_MAX_CLUST];
 	float                min_inter_mahal;
@@ -131,6 +141,7 @@ typedef struct {
 	/* Wi-Fi L-STF/L-LTF working arrays */
 	float      wifi_bb[2 * 2048];
 	float      wifi_fft[2 * 64];
+	norff_wifi_rff_t wifi_rff;
 } norff_ws_t;
 
 void norff_ws_init(norff_ws_t *ws);
@@ -144,7 +155,7 @@ int  norff_lte_acc_sf_40m(norff_ws_t *ws, norff_lte_acc_t *acc,
 			  double lead_40m, float rx_dc_i, float rx_dc_q);
 void norff_lte_acc_finish(const norff_lte_acc_t *acc, norff_lte_rff_t *out);
 
-/* Blind zero-MAC 40 MS/s 2.4 GHz Wi-Fi RFFI & online clustering. */
+/* Blind zero-MAC 40 MS/s 2.4 GHz Wi-Fi RFFI & deterministic batch clustering. */
 void norff_wifi_init(norff_wifi_rff_t *wf, int channel, float lo_shift_hz);
 int  norff_wifi_scan_40m(norff_ws_t *ws, const int16_t *iq40, int n_samp,
 			 int channel, float lo_shift_hz,

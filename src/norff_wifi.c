@@ -3,6 +3,7 @@
  * transmitter fingerprinting & online Mahalanobis clustering.
  * Never decodes SIGNAL, MAC, BSSID, SSID, or payload. Zero heap, 0 B .bss. */
 #include "norff.h"
+#include "norff_json.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -247,8 +248,50 @@ static float wf_dist(const float a[NORFF_WIFI_FEAT_N], const float b[NORFF_WIFI_
 void norff_wifi_ingest(norff_wifi_rff_t *wf, const norff_wifi_feat_t *f)
 {
 	if (!wf || !f || !f->ok) return;
-	float v[NORFF_WIFI_FEAT_N];
-	wf_pack_feat(f, v);
+	norff_wifi_sample_t sample = { .snr = f->snr_db };
+	wf_pack_feat(f, sample.feature);
+	for (int i = 0; i < NORFF_WIFI_FEAT_N; i++) {
+		if (isfinite(sample.feature[i])) continue;
+		wf->n_nonfinite_dropped++;
+		return;
+	}
+	if (!isfinite(sample.snr)) {
+		wf->n_nonfinite_dropped++;
+		return;
+	}
+	if (wf->n_frames_total >= NORFF_WIFI_MAX_FRAMES) {
+		wf->n_capacity_dropped++;
+		return;
+	}
+	wf->samples[wf->n_frames_total++] = sample;
+}
+
+static bool sample_before(const norff_wifi_sample_t *a, const norff_wifi_sample_t *b)
+{
+	for (int i = 0; i < NORFF_WIFI_FEAT_N; i++) {
+		if (a->feature[i] < b->feature[i]) return true;
+		if (a->feature[i] > b->feature[i]) return false;
+	}
+	return a->snr < b->snr;
+}
+
+static void sort_samples(norff_wifi_rff_t *wf)
+{
+	for (int gap = wf->n_frames_total / 2; gap > 0; gap /= 2) {
+		for (int i = gap; i < wf->n_frames_total; i++) {
+			const norff_wifi_sample_t value = wf->samples[i];
+			int j = i;
+			for (; j >= gap && sample_before(&value, &wf->samples[j - gap]); j -= gap) {
+				wf->samples[j] = wf->samples[j - gap];
+			}
+			wf->samples[j] = value;
+		}
+	}
+}
+
+static void cluster_sample(norff_wifi_rff_t *wf, const norff_wifi_sample_t *sample)
+{
+	const float *v = sample->feature;
 	int best = -1;
 	float bd = 1e9f;
 	for (int c = 0; c < wf->n_clusters; c++) {
@@ -268,13 +311,15 @@ void norff_wifi_ingest(norff_wifi_rff_t *wf, const norff_wifi_feat_t *f)
 		const float d2 = v[i] - cl->mean[i];
 		cl->m2[i] += d1 * d2;
 	}
-	cl->snr_db_mean += (f->snr_db - cl->snr_db_mean) * inv;
-	wf->n_frames_total++;
+	cl->snr_db_mean += (sample->snr - cl->snr_db_mean) * inv;
 }
 
 void norff_wifi_finalize(norff_wifi_rff_t *wf)
 {
-	if (!wf || wf->n_clusters <= 0) return;
+	if (!wf || wf->n_frames_total <= 0) return;
+	wf->n_clusters = 0;
+	sort_samples(wf);
+	for (int i = 0; i < wf->n_frames_total; i++) cluster_sample(wf, &wf->samples[i]);
 	float intra_sum = 0.0f;
 	for (int c = 0; c < wf->n_clusters; c++) {
 		norff_wifi_cluster_t *cl = &wf->clust[c];
@@ -301,28 +346,40 @@ void norff_wifi_finalize(norff_wifi_rff_t *wf)
 				       : 0.0f;
 }
 
+static bool format_cluster(const norff_wifi_cluster_t *cl, bool comma,
+			   char *buf, int max_len, int *off)
+{
+	char n[9][32];
+	return json_append(buf, max_len, off,
+		"%s{\"n\":%d,\"cfo_ppm\":%s,\"lo_dbc\":%s,\"iq_db\":%s,\"tilt_db\":%s,"
+		"\"rip_db\":%s,\"pn_deg\":%s,\"aclr_dbc\":%s,\"snr_db\":%s,\"intra\":%s}",
+		comma ? "," : "", cl->n_frames,
+		json_number(cl->mean[0], true, n[0]), json_number(cl->mean[1], true, n[1]),
+		json_number(cl->mean[2], true, n[2]), json_number(cl->mean[3], true, n[3]),
+		json_number(cl->mean[4], true, n[4]), json_number(cl->mean[5], true, n[5]),
+		json_number(cl->mean[6], true, n[6]), json_number(cl->snr_db_mean, true, n[7]),
+		json_number(cl->intra_mahal, cl->n_frames > 1, n[8]));
+}
+
 int norff_format_wifi_json(const norff_wifi_rff_t *wf, char *buf, int max_len)
 {
-	if (!wf || !buf || max_len < 64) return 0;
-	int off = snprintf(buf, (size_t)max_len,
-			   "{\"v\":\"%s\",\"rx_only\":true,\"zero_mac\":true,\"ch\":%d,"
-			   "\"lo_shift_hz\":%.1f,\"frames\":%d,\"clusters\":%d,"
-			   "\"min_inter\":%.2f,\"mean_intra\":%.2f,\"sep_ratio\":%.2f,\"items\":[",
-			   NORFF_VERSION, wf->channel, (double)wf->lo_shift_hz,
-			   wf->n_frames_total, wf->n_clusters,
-			   (double)wf->min_inter_mahal, (double)wf->mean_intra_mahal,
-			   (double)wf->separation_ratio);
-	for (int c = 0; c < wf->n_clusters && off < max_len - 32; c++) {
-		const norff_wifi_cluster_t *cl = &wf->clust[c];
-		off += snprintf(buf + off, (size_t)(max_len - off),
-				"%s{\"n\":%d,\"cfo_ppm\":%.2f,\"lo_dbc\":%.1f,\"iq_db\":%.2f,"
-				"\"tilt_db\":%.2f,\"rip_db\":%.2f,\"pn_deg\":%.2f,\"aclr_dbc\":%.1f,"
-				"\"snr_db\":%.1f,\"intra\":%.2f}",
-				c ? "," : "", cl->n_frames, (double)cl->mean[0], (double)cl->mean[1],
-				(double)cl->mean[2], (double)cl->mean[3], (double)cl->mean[4],
-				(double)cl->mean[5], (double)cl->mean[6],
-				(double)cl->snr_db_mean, (double)cl->intra_mahal);
+	if (!wf || !buf || max_len < 1 || wf->n_clusters < 0 || wf->n_clusters > NORFF_WIFI_MAX_CLUST)
+		return -1;
+	int off = 0;
+	char n[4][32];
+	if (!json_append(buf, max_len, &off,
+		"{\"v\":\"%s\",\"rx_only\":true,\"zero_mac\":true,\"ch\":%d,"
+		"\"lo_shift_hz\":%s,\"frames\":%d,\"clusters\":%d,\"capacity_dropped\":%d,"
+		"\"nonfinite_dropped\":%d,\"min_inter\":%s,\"mean_intra\":%s,\"sep_ratio\":%s,\"items\":[",
+		NORFF_VERSION, wf->channel, json_number(wf->lo_shift_hz, true, n[0]),
+		wf->n_frames_total, wf->n_clusters, wf->n_capacity_dropped, wf->n_nonfinite_dropped,
+		json_number(wf->min_inter_mahal, wf->n_clusters >= 2, n[1]),
+		json_number(wf->mean_intra_mahal, wf->n_frames_total > wf->n_clusters, n[2]),
+		json_number(wf->separation_ratio, wf->n_clusters >= 2 &&
+			    wf->n_frames_total > wf->n_clusters, n[3]))) return -1;
+	for (int c = 0; c < wf->n_clusters; c++) {
+		if (!format_cluster(&wf->clust[c], c > 0, buf, max_len, &off)) return -1;
 	}
-	if (off < max_len - 4) off += snprintf(buf + off, (size_t)(max_len - off), "]}");
+	if (!json_append(buf, max_len, &off, "]}")) return -1;
 	return off;
 }

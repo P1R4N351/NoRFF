@@ -19,7 +19,13 @@ Receive-only, bare-`$5` ESP32-S3 **self-calibrating RX-de-embedded physical-laye
    - Extracts self-de-embedded RX & TX I/Q imbalance (IRR, gain dB, phase deg), TX LO leakage vs empty-guard control, 2/4-port PA/feeder gain & group-delay skew (`port_xcorr` via delay-invariant adjacent-pilot slope coherence), and `40 MS/s` out-of-band ACLR asymmetry.
 2. **Blind Zero-MAC Wi-Fi RFFI (`40 MS/s`, 2.4 GHz):**
    - Twin-64 `L-LTF` correlator with `L-STF` false-trigger rejection: `(p_non4/40) >= 0.35*(p_4/12)`, `g_lltf_seq`-equalized adjacent-subcarrier coherence `coh >= 0.55`, and RMS phase noise `pn_deg <= 25.0°`.
-   - Clusters 7-feature hardware vectors (`cfo_ppm`, `lo_leak_dbc`, `iq_mirror_db`, `ltf_tilt_db`, `ltf_ripple_db`, `phase_noise_deg`, `guard_aclr_dbc`) online via Welford variance and scaled Mahalanobis distance.
+   - Clusters 7-feature hardware vectors (`cfo_ppm`, `lo_leak_dbc`, `iq_mirror_db`, `ltf_tilt_db`, `ltf_ripple_db`, `phase_noise_deg`, `guard_aclr_dbc`) in a deterministic batch using fixed feature scales and Welford variance.
+
+## v1.0.1 report format
+
+LTE uses cyclic-prefix phase to qualify the 2 kHz ambiguity in the 0.5 ms CRS carrier estimate. A subframe with an ambiguous estimate is excluded from the LTE accumulation. Wi-Fi groups sorted sets of finite features, so reordering the same accepted frames gives the same grouping. The 900-frame batch covers the firmware capture budget. Capacity and nonfinite drops are reported. Clusters describe feature similarity. Unsupported and nonfinite estimates are JSON `null`.
+
+The published v1.0.0 captures below use the older report format. See the v1.0.1 release for new verification results.
 
 ## Live Bare `M5StickS3` Proof (`data/norff_v1.0.0_live.json`)
 
