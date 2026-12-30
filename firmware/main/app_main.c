@@ -13,13 +13,15 @@
 #include "norff.h"
 #include "nvs_flash.h"
 #include "sdr_os.h"
+#include "watcher_trial.h"
 
-#define APP_FRAME_CYC 2400000ULL
-#define APP_LEAD_US   40U
-#define APP_WAIT_US   6000U
-#define APP_N_SF      8
-#define APP_LTE_TRIES 12
-#define APP_WIFI_CAPS 150
+#define APP_FRAME_CYC    2400000ULL
+#define APP_LEAD_US      40U
+#define APP_WAIT_US      6000U
+#define APP_N_SF         8
+#define APP_LTE_TRIES    12
+#define APP_WIFI_CAPS    150
+#define APP_FULL_JSON_SZ 32768U
 
 static const uint32_t g_lte_targets[4] = { 1937500U, 2120000U, 2605000U, 2650000U };
 static const int g_wifi_chans[3] = { 1, 6, 11 };
@@ -28,7 +30,21 @@ typedef struct {
 	norff_ws_t *ws;
 	uint32_t   *words;
 	int16_t    *iq40;
+	char       *full_json;
+	size_t      full_pos;
+	int         lte_runs;
+	int         wifi_runs;
 } app_ctx_t;
+
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+static void jcat(app_ctx_t *ctx, const char *s)
+{
+	if (!ctx || !ctx->full_json || !s || ctx->full_pos + 1U >= APP_FULL_JSON_SZ) return;
+	const size_t rem = APP_FULL_JSON_SZ - ctx->full_pos;
+	const int w = snprintf(ctx->full_json + ctx->full_pos, rem, "%s", s);
+	if (w > 0) ctx->full_pos += ((size_t)w < rem) ? (size_t)w : (rem - 1U);
+}
+#endif
 
 static void *psram_calloc(size_t n, size_t sz)
 {
@@ -229,6 +245,11 @@ static void measure_lte_shift(app_ctx_t *ctx, uint32_t f_khz, const novsa_cell_t
 			   (unsigned long)f_khz, dk, gain, pll_ret, ok, APP_N_SF);
 	if (written >= 0) {
 		sdr_console_printf("NORFF_LTE_JSON=%s\n", json);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		if (ctx->lte_runs > 0) jcat(ctx, ",");
+		jcat(ctx, json);
+		ctx->lte_runs++;
+#endif
 	} else {
 		sdr_console_printf("[NORFF] LTE_JSON_ERROR\n");
 	}
@@ -259,46 +280,143 @@ static void run_wifi_chan(app_ctx_t *ctx, int ch)
 			   ch, gain, wf->n_frames_total, wf->n_clusters);
 	if (written >= 0) {
 		sdr_console_printf("NORFF_WIFI_JSON=%s\n", json);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		if (ctx->wifi_runs > 0) jcat(ctx, ",");
+		jcat(ctx, json);
+		ctx->wifi_runs++;
+#endif
 	} else {
 		sdr_console_printf("[NORFF] WIFI_JSON_ERROR\n");
 	}
 }
 
+static bool alloc_ctx(app_ctx_t *ctx)
+{
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->ws = (norff_ws_t *)psram_calloc(1U, sizeof(*ctx->ws));
+	ctx->words = (uint32_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX, sizeof(uint32_t));
+	ctx->iq40 = (int16_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX * 2U, sizeof(int16_t));
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	ctx->full_json = (char *)psram_calloc(APP_FULL_JSON_SZ, sizeof(char));
+	if (!ctx->full_json) return false;
+#endif
+	return ctx->ws && ctx->words && ctx->iq40;
+}
+
+static void free_ctx(app_ctx_t *ctx)
+{
+	if (!ctx) return;
+	free(ctx->ws);
+	free(ctx->words);
+	free(ctx->iq40);
+	free(ctx->full_json);
+	memset(ctx, 0, sizeof(*ctx));
+}
+
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+static void run_all_targets(app_ctx_t *ctx, const wt_ctx_t *trial)
+{
+	jcat(ctx, "{\"v\":\"" NORFF_VERSION "\",\"app\":\"norff_fw\",\"lte\":[");
+	for (int i = 0; i < 4; i++) {
+		if (trial && watcher_trial_deadline_reached(trial)) break;
+		novsa_cell_t cell;
+		uint64_t sf0_cyc = 0ULL;
+		int32_t ppb = 0;
+		if (!lock_lte(ctx, g_lte_targets[i], &cell, &sf0_cyc, &ppb)) continue;
+		const uint64_t fcyc = (uint64_t)((int64_t)APP_FRAME_CYC * (1000000000LL + ppb) / 1000000000LL);
+		if (g_lte_targets[i] >= 2645000U) {
+			static const int shifts[4] = { -10, 10, -20, 20 };
+			for (int j = 0; j < 4; j++) {
+				if (trial && watcher_trial_deadline_reached(trial)) break;
+				measure_lte_shift(ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, shifts[j]);
+			}
+		} else {
+			measure_lte_shift(ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, 10);
+			if (!trial || !watcher_trial_deadline_reached(trial)) {
+				measure_lte_shift(ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, -10);
+			}
+		}
+	}
+	jcat(ctx, "],\"wifi\":[");
+	for (int c = 0; c < 3; c++) {
+		if (trial && watcher_trial_deadline_reached(trial)) break;
+		run_wifi_chan(ctx, g_wifi_chans[c]);
+	}
+	jcat(ctx, "]}\n");
+}
+#else
+static void run_all_targets(app_ctx_t *ctx)
+{
+	for (int i = 0; i < 4; i++) {
+		novsa_cell_t cell;
+		uint64_t sf0_cyc = 0ULL;
+		int32_t ppb = 0;
+		if (!lock_lte(ctx, g_lte_targets[i], &cell, &sf0_cyc, &ppb)) continue;
+		const uint64_t fcyc = (uint64_t)((int64_t)APP_FRAME_CYC * (1000000000LL + ppb) / 1000000000LL);
+		if (g_lte_targets[i] >= 2645000U) {
+			static const int shifts[4] = { -10, 10, -20, 20 };
+			for (int j = 0; j < 4; j++) {
+				measure_lte_shift(ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, shifts[j]);
+			}
+		} else {
+			measure_lte_shift(ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, 10);
+			measure_lte_shift(ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, -10);
+		}
+	}
+	for (int c = 0; c < 3; c++) run_wifi_chan(ctx, g_wifi_chans[c]);
+}
+#endif
+
 void app_main(void)
 {
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	wt_ctx_t trial;
+	if (!watcher_trial_preflight(&trial)) return;
+#else
 	esp_err_t err = nvs_flash_init();
 	if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
 		(void)nvs_flash_erase();
 		(void)nvs_flash_init();
 	}
+#endif
 	sdr_os_init();
-	if (esp_sdr_init() != 0) { sdr_console_printf("[NORFF] esp_sdr_init failed\n"); return; }
+	if (esp_sdr_init() != 0) {
+		sdr_console_printf("[NORFF] esp_sdr_init failed\n");
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		watcher_trial_finish(&trial, "norff_fw", "norff", NULL,
+				     "{\"app\":\"norff_fw\",\"v\":\"" NORFF_VERSION "\",\"ok\":false,\"reason\":\"sdr_init\"}");
+#endif
+		return;
+	}
 	app_ctx_t ctx;
-	ctx.ws = (norff_ws_t *)psram_calloc(1U, sizeof(*ctx.ws));
-	ctx.words = (uint32_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX, sizeof(uint32_t));
-	ctx.iq40 = (int16_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX * 2U, sizeof(int16_t));
-	if (!ctx.ws || !ctx.words || !ctx.iq40) { sdr_console_printf("[NORFF] OOM\n"); return; }
+	if (!alloc_ctx(&ctx)) {
+		sdr_console_printf("[NORFF] OOM\n");
+		free_ctx(&ctx);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		watcher_trial_finish(&trial, "norff_fw", "norff", NULL,
+				     "{\"app\":\"norff_fw\",\"v\":\"" NORFF_VERSION "\",\"ok\":false,\"reason\":\"oom\"}");
+#endif
+		return;
+	}
 	norff_ws_init(ctx.ws);
 	(void)esp_sdr_set_freq_khz(1937500U);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	vTaskDelay(pdMS_TO_TICKS(1000));
+#else
 	vTaskDelay(pdMS_TO_TICKS(3000));
+#endif
 	sdr_console_printf("[NORFF] v" NORFF_VERSION " receive-only RFFI analyzer ready\n");
-	for (int i = 0; i < 4; i++) {
-		novsa_cell_t cell;
-		uint64_t sf0_cyc = 0ULL;
-		int32_t ppb = 0;
-		if (lock_lte(&ctx, g_lte_targets[i], &cell, &sf0_cyc, &ppb)) {
-			const uint64_t fcyc = (uint64_t)((int64_t)APP_FRAME_CYC * (1000000000LL + ppb) / 1000000000LL);
-			if (g_lte_targets[i] >= 2645000U) {
-				static const int shifts[4] = { -10, 10, -20, 20 };
-				for (int j = 0; j < 4; j++) {
-					measure_lte_shift(&ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, shifts[j]);
-				}
-			} else {
-				measure_lte_shift(&ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, 10);
-				measure_lte_shift(&ctx, g_lte_targets[i], &cell, sf0_cyc, fcyc, -10);
-			}
-		}
-	}
-	for (int c = 0; c < 3; c++) run_wifi_chan(&ctx, g_wifi_chans[c]);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	run_all_targets(&ctx, &trial);
 	sdr_console_printf("[NORFF] DONE\n");
+	char sum[256];
+	(void)snprintf(sum, sizeof(sum),
+		       "{\"app\":\"norff_fw\",\"v\":\"" NORFF_VERSION "\",\"seq\":%lu,\"ok\":true,\"lte_runs\":%d,\"wifi_chans\":%d,\"reason\":\"done\"}",
+		       (unsigned long)trial.seq, ctx.lte_runs, ctx.wifi_runs);
+	watcher_trial_finish(&trial, "norff_fw", "norff", ctx.full_json, sum);
+#else
+	run_all_targets(&ctx);
+	sdr_console_printf("[NORFF] DONE\n");
+#endif
+	free_ctx(&ctx);
 }

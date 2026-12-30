@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define NORFF_RX_ONLY        1
-#define NORFF_VERSION        "1.0.1"
+#define NORFF_VERSION        "1.0.2"
 #define NORFF_MAX_PORTS      4
 #define NORFF_WIFI_MAX_CLUST 8
 #define NORFF_WIFI_FEAT_N    7

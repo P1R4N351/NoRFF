@@ -82,3 +82,20 @@ cd firmware && . $IDF_PATH/export.sh && idf.py build
 ## License
 
 AGPL-3.0-or-later (see [LICENSE](LICENSE)). The bundled `esp_sdr` component inherits GPL-3.0-or-later from ESPARGOS `esp-sdr`.
+
+---
+
+## v1.0.2 — SenseCAP Watcher `ota_2` Trial-Slot Port (Indoor Lab)
+
+Added dual-board `SDR_BOARD=sensecap-watcher` support (`watcher_trial.{h,c}`, `watcher_trial_model.h`, `partitions_sensecap_watcher_ota2.csv`, `sdkconfig.sensecap-watcher`) with fail-closed `ota_2` auto-return (`PIRANESI_TRIAL_SLOT_AUTO_RETURN_V2`), zero `nvs_flash_erase`, and PSRAM JSON archiving (`32,768 B` buffer). Build with:
+
+```sh
+cd firmware && idf.py -B build-watcher -DSDR_BOARD=sensecap-watcher set-target esp32s3 build
+```
+
+Live indoor lab (USB-cabled SenseCAP Watcher) capture via `watcher-vui 2.11.29` (`seq=56`, `cb_tripped=false`, auto-returned to `ota_1`, archived at `data/norff_v1.0.2_watcher_zlab.json`, `10,280 B` on SD, SHA-256 `0038e2aab7255f319ee7dff9f5a82b0d45df91ecd3b39e0775825ddccb8a93ad`):
+
+- **10/10 LTE runs (`PCI 156`):** `1937.5 MHz` (`dk=+10/-11`, `8/8` SF each, `RX IRR 30.74–36.21 dB`), `2120.0 MHz` (`dk=+10/-11`, `6/8` & `5/8`, `RX IRR 31.60–36.49 dB`), `2605.0 MHz` TDD (`dk=+10/-11`, `8/8` each, `SINR 18.46–19.01 dB`, `TX IRR 36.50–53.74 dB`), and `2650.0 MHz` 4-shift sweep (`dk=-11/+10/-20/+21`, `3–6/8` SF, `RX IRR 25.22–29.03 dB`, `ACLR asym -1.72..+1.15 dB`).
+- **3/3 blind zero-MAC Wi-Fi channels:** `ch=1` (`9` frames, `8` clusters, `min_inter=3.11`, `mean_intra=0.14`, `sep_ratio=22.55`), `ch=6` (`0` frames, clean `null` metrics), `ch=11` (`4` frames, `3` clusters, `min_inter=5.70`, `mean_intra=0.70`, `sep_ratio=8.09`).
+
+`norff-watcher-ota2-v1.0.2.bin`: `413,024 B`, SHA-256 `7f21c668f24df69c133d94bf7b53fc4c224bea4f63be37a9b625e68d75dac95f`, `no_tx.cmake` PASS.
