@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "norff.h"
+#include "softsim_gate.h"
 #include "nvs_flash.h"
 #include "sdr_os.h"
 #include "watcher_trial.h"
@@ -405,7 +406,14 @@ void app_main(void)
 #else
 	vTaskDelay(pdMS_TO_TICKS(3000));
 #endif
-	sdr_console_printf("[NORFF] v" NORFF_VERSION " receive-only RFFI analyzer ready\n");
+#ifdef SDR_ENABLE_TX
+	softsim_gate_t gate;
+	softsim_gate_clear(&gate);
+	sdr_console_printf("[NORFF] v" NORFF_VERSION " mode=rxtx_softsim_gated gate_idle_rc=%d\n",
+			   softsim_gate_require_tx(&gate));
+#else
+	sdr_console_printf("[NORFF] v" NORFF_VERSION " mode=rx_only receive-only RFFI analyzer ready\n");
+#endif
 #if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
 	run_all_targets(&ctx, &trial);
 	sdr_console_printf("[NORFF] DONE\n");

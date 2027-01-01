@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define NORFF_RX_ONLY        1
-#define NORFF_VERSION        "1.0.2"
+#define NORFF_VERSION        "1.1.0"
 #define NORFF_MAX_PORTS      4
 #define NORFF_WIFI_MAX_CLUST 8
 #define NORFF_WIFI_FEAT_N    7
@@ -166,6 +166,75 @@ void norff_wifi_finalize(norff_wifi_rff_t *wf);
 /* Strict zero-PII RFC-8259 JSON formatters. */
 int  norff_format_lte_json(const norff_lte_rff_t *r, char *buf, int max_len);
 int  norff_format_wifi_json(const norff_wifi_rff_t *wf, char *buf, int max_len);
+
+/* Closed-loop commercial macro-cell UL OLLA & PA-linearity tomography (v1.1.0). */
+#define NORFF_OLLA_MAX_ATTEMPTS 128U
+#define NORFF_OLLA_MAX_STEPS    18U
+
+typedef struct {
+	int8_t   tx_step;         /* ESP32-S3 TX gain step (0..17) */
+	float    power_dbm;       /* nominal TX power (dBm) */
+	uint32_t elapsed_ms;      /* window/attempt duration (ms) */
+	float    temp_c;          /* hardware die temperature (C), NAN if absent */
+	float    cfo_hz;          /* residual DL CRS CFO (Hz) */
+	uint8_t  setup_complete;  /* 1 if RRC SetupComplete reached */
+	uint8_t  auth_0x52;       /* NAS Auth Request count */
+	uint8_t  auth_0x54;       /* NAS Auth Reject count */
+	uint8_t  rrc5;            /* RRC Release count */
+	uint16_t ul_grants;
+	uint16_t ul_fast;
+	uint16_t mcs_hist[32];    /* non-CQI UL DCI 0 grants by MCS 0..31 */
+} norff_olla_attempt_t;
+
+typedef struct {
+	uint8_t  used;
+	int8_t   tx_step;
+	double   power_dbm;
+	uint32_t n_attempts;
+	double   sc_rate;
+	double   auth_rt_rate;
+	uint32_t ul_grants;
+	uint32_t ul_fast;
+	double   ul_fast_rate;
+	uint32_t total_mcs_grants;
+	uint32_t fresh_grants;    /* MCS 0..28 */
+	uint32_t qpsk_grants;     /* MCS 0..10 */
+	uint32_t qam16_grants;    /* MCS 11..20 */
+	uint32_t retx_grants;     /* MCS 29..31 */
+	double   qpsk_frac;
+	double   qam16_frac;
+	double   retx_frac;
+	double   mean_mcs;        /* over fresh 0..28 */
+	int      max_mcs;         /* max fresh 0..28, -1 if none */
+	double   mean_tbs_bits;   /* TS 36.213 1-PRB TBS over MCS 0..20 */
+	double   mean_temp_c;
+	double   cfo_span_hz;
+	double   cfo_rate_hz_s;
+} norff_olla_step_t;
+
+typedef enum {
+	NORFF_REGIME_PLATEAU_OR_INSUFFICIENT = 0,
+	NORFF_REGIME_SNR_LIMITED = 1,
+	NORFF_REGIME_PA_COMPRESSION = 2,
+} norff_olla_regime_t;
+
+typedef struct {
+	uint32_t n_attempts;
+	uint32_t n_steps;
+	double   mcs_slope_per_db;
+	double   mcs_slope_se;
+	double   mcs_slope_t;
+	double   qam16_slope_per_db;
+	double   retx_slope_per_db;
+	int8_t   best_step;
+	double   best_mean_mcs;
+	norff_olla_regime_t regime;
+	norff_olla_step_t steps[NORFF_OLLA_MAX_STEPS];
+} norff_olla_report_t;
+
+int  norff_olla_analyze(const norff_olla_attempt_t *atts, size_t count,
+			norff_olla_report_t *out);
+int  norff_format_olla_json(const norff_olla_report_t *r, char *buf, int max_len);
 
 #ifdef __cplusplus
 }
